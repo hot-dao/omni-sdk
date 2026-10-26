@@ -8,10 +8,37 @@ import { ApiError } from "./errors";
 
 type RequestOptions = RequestInit & { endpoint?: string | string[]; retry?: number; retryDelay?: number };
 
+/**
+ * hex-mpc (https://mpc.hex-api.app, OpenAPI at /openapi.json): signs the bridge's deposits, withdrawals and clears,
+ * relays them (it sends the NEAR txs and pays their gas), keeps the bridge registry, and proxies the NEAR Intents
+ * solver relay. It replaces the old backend's bridge endpoints (`process_bridge_deposit`, `clear_completed_withdrawal`,
+ * `auto_deposit_register`, `intent-solver`) and HOR (rpc1/rpc2.hotdao.ai).
+ */
+export const HEX_MPC_API = "https://mpc.hex-api.app";
+
+/** hex-mpc's `/relay/deposit` answer */
+export type RelayDepositResult = {
+  status: "credited" | "already_credited" | "signed";
+  chain_id: number;
+  nonce: string;
+  amount: string;
+  token_id: string;
+  receiver: string;
+  intent_account: string;
+  signature?: string;
+  /** the `mt_deposit_call` hex-mpc sent, and the relay account that sent it */
+  near_tx?: string;
+  near_sender?: string;
+};
+
+/** hex-mpc's `/relay/clear` answer */
+export type RelayClearResult = { status: "cleared"; hash: string; sender_id: string } | { status: "already_cleared" };
+
 class OmniApi {
   headers: Record<string, string> = {};
 
-  constructor(readonly api: string[] = ["https://api0.herewallet.app", "https://api2.herewallet.app"], readonly mpcApi: string[] = ["https://rpc1.hotdao.ai", "https://rpc2.hotdao.ai"]) {}
+  /** `api`: the HOT backend, for swap quotes and token lists only; `mpcApi`: hex-mpc, for everything the bridge does */
+  constructor(readonly api: string[] = ["https://api0.herewallet.app", "https://api2.herewallet.app"], readonly mpcApi: string[] = [HEX_MPC_API]) {}
 
   setApiKey(apiKey: string) {
     this.headers["api-key"] = apiKey;
@@ -65,6 +92,7 @@ class OmniApi {
     return await this.request(req, init);
   }
 
+  /** @deprecated the old backend's withdrawal tracking; withdrawToken records withdrawals with `registerWithdrawal` */
   async notifyWithdrawal(nearTx: string) {
     await this.requestApi(`/api/v1/evm/bridge_withdrawal_hash?near_trx=${nearTx}`, {
       endpoint: "https://api.hot-labs.org",
@@ -74,6 +102,24 @@ class OmniApi {
     });
   }
 
+  /**
+   * The gasless withdrawals (paid through bridge-refuel.hot.tg) pending in omni, from hex-mpc's bridge history
+   * (`GET /bridge/transfers`): chain, receiver (0x hex on EVM, omni's base58 elsewhere) and nonce.
+   */
+  async getPendingGaslessWithdrawals(): Promise<{ chain: number; receiver: string; nonce: string }[]> {
+    const out: { chain: number; receiver: string; nonce: string }[] = [];
+    let cursor: string | null = null;
+    do {
+      const query = `direction=withdrawal&status=pending&limit=200${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`;
+      const res = await this.requestRpc(`/bridge/transfers?${query}`, { method: "GET", retry: 2 });
+      const page: { items: { chain: string; receiver: string | null; nonce?: string; gasless?: boolean }[]; next_cursor: string | null } = await res.json();
+      for (const row of page.items) if (row.gasless && row.receiver && row.nonce) out.push({ chain: Number(row.chain), receiver: row.receiver, nonce: row.nonce });
+      cursor = page.next_cursor;
+    } while (cursor);
+    return out;
+  }
+
+  /** @deprecated the old backend's list; iterateWithdrawals reads `getPendingGaslessWithdrawals` */
   async getPendingsWithdrawals(): Promise<PendingWidthdrawData[]> {
     const res = await fetch("https://api0.herewallet.app/api/v1/transactions/hot_bridge_withdrawals");
     const { withdrawals } = await res.json();
@@ -86,10 +132,17 @@ class OmniApi {
     return tokens;
   }
 
+  /** Server time for Stellar deposit nonces: seconds * 10^12, as a string */
   async getTime() {
-    const res = await this.requestApi("/api/v1/web/time", { method: "GET" });
+    const res = await this.requestRpc("/v1/time", { method: "GET" });
     const { ts } = await res.json();
     return ts;
+  }
+
+  /** JSON-RPC call to the NEAR Intents solver relay (`publish_intents`, `get_status`) through hex-mpc, its answer as is */
+  async solverRpc(method: string, params: unknown[]): Promise<{ result?: any; error?: { message?: string } }> {
+    const res = await this.requestRpc("/intents/solver", { method: "POST", body: JSON.stringify({ id: "dontcare", jsonrpc: "2.0", method, params }) });
+    return await res.json();
   }
 
   async getSwapQuoteExectOut(
@@ -127,11 +180,35 @@ class OmniApi {
     return await res.json();
   }
 
+  /** Records the account's deposit receiver in hex-mpc's bridge registry (the old `auto_deposit_register`) */
   async registerDeposit(intentAccount: string) {
-    await this.requestApi(`/api/v1/transactions/hot_bridges/auto_deposit_register`, {
-      body: JSON.stringify({ intent_id: intentAccount }),
-      method: "POST",
-    });
+    await this.requestRpc("/bridge/register", { body: JSON.stringify({ intent_account: intentAccount }), method: "POST" });
+  }
+
+  /**
+   * Records a withdrawal just made in hex-mpc's bridge registry, so a stuck one can be found and finished. `chain_id` is
+   * omni's number (TON: 1117), `receiver` the target chain's address, `near_tx` the tx that published the intent.
+   */
+  async registerWithdrawal(args: { chain_id: number; nonce: string; receiver: string; intent_account?: string; near_tx?: string }): Promise<{ recorded: boolean }> {
+    if (args.chain_id === 1111) args.chain_id = 1117;
+    const res = await this.requestRpc("/bridge/withdrawals", { method: "POST", body: JSON.stringify(args) });
+    return await res.json();
+  }
+
+  /**
+   * hex-mpc checks the deposit on its source chain, signs it and sends `mt_deposit_call` itself, paying the gas.
+   * `chain_id` is omni's number (TON: 1117), `token_id` / `receiver_id` omni's base58 forms; `source_tx`, when known,
+   * links the credit to the deposit in the registry.
+   */
+  async relayDeposit(args: { chain_id: number; nonce: string; amount: string; token_id: string; receiver_id: string; intent_account: string; source_tx?: string }): Promise<RelayDepositResult> {
+    const res = await this.requestRpc("/relay/deposit", { method: "POST", body: JSON.stringify(args), retry: 3, retryDelay: 10_000 });
+    return await res.json();
+  }
+
+  /** hex-mpc signs and sends `clear_completed_withdrawal`; a 400 "Nonce was not used on target chain" until the payout lands */
+  async relayClear(nonce: string): Promise<RelayClearResult> {
+    const res = await this.requestRpc("/relay/clear", { method: "POST", body: JSON.stringify({ nonce }) });
+    return await res.json();
   }
 
   async getBridgeTokens(): Promise<{ groups: Record<string, string[]>; liquidityContract: string }> {
@@ -188,11 +265,15 @@ class OmniApi {
     return await res.json();
   }
 
-  async executeClearWithdraw(chain: number, nonce: string, receiverId: string): Promise<{ signature: string; hash?: string; sender_id?: string }> {
+  /**
+   * hex-mpc clears it itself (`/relay/clear`): `{ hash, sender_id }`, or `{ cleared: true }` when it was already;
+   * failing that, a signature to send `clear_completed_withdrawal` with
+   */
+  async executeClearWithdraw(chain: number, nonce: string, receiverId: string): Promise<{ signature?: string; hash?: string; sender_id?: string; cleared?: boolean }> {
     try {
-      const body = JSON.stringify({ nonce });
-      const res = await this.requestApi("/api/v1/transactions/clear_completed_withdrawal", { method: "POST", body });
-      return await res.json();
+      const result = await this.relayClear(nonce);
+      if (result.status === "already_cleared") return { cleared: true };
+      return { hash: result.hash, sender_id: result.sender_id };
     } catch {
       return await this.clearWithdrawSign(chain, nonce, receiverId);
     }
@@ -205,6 +286,11 @@ class OmniApi {
     return await res.json();
   }
 
+  /**
+   * Credits the deposit: hex-mpc relays it (`/relay/deposit`: `{ hash, sender_id }`, or `{ status: "ok" }` when it was
+   * credited already); failing that (a legacy receiver, a chain hex-mpc does not relay), a signature for the caller's
+   * own `mt_deposit_call`.
+   */
   async executeDeposit(args: {
     chain_id: number;
     nonce: string;
@@ -213,15 +299,16 @@ class OmniApi {
     token_id: string;
     amount: string;
     msg: string;
-  }): Promise<{ signature: string; hash?: string; sender_id?: string; status?: "ok" }> {
+    intent_account: string;
+    source_tx?: string;
+  }): Promise<{ signature?: string; hash?: string; sender_id?: string; status?: "ok" }> {
+    if (args.chain_id === 1111) args.chain_id = 1117;
     try {
-      if (args.chain_id === 1111) args.chain_id = 1117;
-      const body = JSON.stringify(args);
-      const res = await this.requestApi("/api/v1/transactions/process_bridge_deposit", { retry: 3, retryDelay: 10_000, method: "POST", body });
-      const result = await res.json();
-
-      if (!result.signature && !result.hash) throw new Error("Failed to execute deposit");
-      return result;
+      const { chain_id, nonce, amount, token_id, receiver_id, intent_account, source_tx } = args;
+      const result = await this.relayDeposit({ chain_id, nonce, amount, token_id, receiver_id, intent_account, ...(source_tx ? { source_tx } : {}) });
+      if (result.status === "already_credited") return { status: "ok" };
+      if (result.near_tx) return { hash: result.near_tx, sender_id: result.near_sender, signature: result.signature };
+      throw new Error("hex-mpc did not credit the deposit");
     } catch {
       try {
         return await this.depositSign(args.chain_id, args.nonce, args.sender_id, args.receiver_id, args.token_id, args.amount, true);

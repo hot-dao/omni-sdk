@@ -19,18 +19,24 @@ Deploy: [https://hot-dao.github.io/omni-sdk](https://hot-dao.github.io/omni-sdk/
 - Find pending withdrawals and finish them
 - View HOT Bridge tokens balances on Intents
 
+## Bridge API
+
+The SDK talks to the HOT bridge API at **https://mpc.hex-api.app** by default (`mpcApi` overrides it): MPC signatures,
+the relay that credits deposits (`/relay/deposit`) and clears withdrawals (`/relay/clear`) and pays their NEAR gas, the
+bridge registry and the NEAR Intents solver relay. Its OpenAPI spec: https://mpc.hex-api.app/openapi.json. The old `api0.herewallet.app` bridge endpoints and `rpc1/rpc2.hotdao.ai`
+are deprecated; `api` (the HOT backend) is still used for swap quotes and token lists.
+
 ## Setup HotBridge
 
 ```ts
-const omni = new OmniBridge({
-  apiKey: "optional",
+const omni = new HotBridge({
   logger: console, // optional
 
   tonRpc: env.TON_API_KEY, // only if use TON
   evmRpc: { 56: ["rpc"] }, // only if use EVM
   solanaRpc: ["rpc"], // only if use SOLANA
 
-  // Relayer for execute intents and omni bridge operations
+  // Only for the fallbacks: a deposit or a clear the bridge API's relay cannot send itself
   executeNearTransaction: async ({ receiverId, actions }) => {
     const hash = await relayer.signAndSendTransaction({ receiverId, actions }).
     return { sender: relayer.accountId, hash };

@@ -184,13 +184,12 @@ class HotBridge {
   /** Iterates over the withdrawals, in parallel for chains and sequentially and chronologically for each chain */
   async iterateWithdrawals(args: { logger?: Logger; signal?: AbortSignal; submitHashesPwd?: string; execute: (pending: WithdrawArgsWithPending) => Promise<string | null> }) {
     const logger = args.logger || new Logger();
-    const pendings = await this.api.getPendingsWithdrawals();
+    // hex-mpc also pays these out itself every minute (its refuel sweep); this is for an operator who pays them too
+    const pendings = await this.api.getPendingGaslessWithdrawals();
     const receivers: Record<number, Set<string>> = {};
     pendings.forEach((pending) => {
-      if (pending.withdraw_data == null) return;
-      if (pending.sender_id !== "bridge-refuel.hot.tg") return;
-      if (receivers[pending.chain_id] == null) receivers[pending.chain_id] = new Set<string>();
-      receivers[pending.chain_id].add(decodeReceiver(pending.chain_id, pending.withdraw_data.receiver_id));
+      if (receivers[pending.chain] == null) receivers[pending.chain] = new Set<string>();
+      receivers[pending.chain].add(pending.receiver.startsWith("0x") ? pending.receiver : decodeReceiver(pending.chain, pending.receiver));
     });
 
     const tasks = Object.entries(receivers).map(async ([chain, receivers]) => {
@@ -249,28 +248,13 @@ class HotBridge {
   }
 
   executeIntents = async (signedDatas: any[], quoteHashes: string[]) => {
-    const res = await this.api.requestApi("/api/v1/evm/intent-solver", {
-      method: "POST",
-      body: JSON.stringify({
-        params: [{ signed_datas: signedDatas, quote_hashes: quoteHashes }],
-        method: "publish_intents",
-        id: "dontcare",
-        jsonrpc: "2.0",
-      }),
-    });
-
-    const { result } = await res.json();
+    const { result } = await this.api.solverRpc("publish_intents", [{ signed_datas: signedDatas, quote_hashes: quoteHashes }]);
     if (result.reason) throw result.reason;
     if (!result.intent_hashes?.length) throw "No intent hashes";
 
     const intentResult = result.intent_hashes[0];
     const getStatus = async () => {
-      const statusRes = await this.api.requestApi("/api/v1/evm/intent-solver", {
-        body: JSON.stringify({ id: "dontcare", jsonrpc: "2.0", method: "get_status", params: [{ intent_hash: intentResult }] }),
-        method: "POST",
-      });
-
-      const { result } = await statusRes.json();
+      const { result } = await this.api.solverRpc("get_status", [{ intent_hash: intentResult }]);
       return result;
     };
 
@@ -360,8 +344,8 @@ class HotBridge {
 
   async clearPendingWithdrawals(withdrawals: WithdrawArgsWithPending[]) {
     const tasks = withdrawals.map<Promise<Action | null>>(async (withdraw) => {
-      const { signature, hash, sender_id } = await this.api.executeClearWithdraw(withdraw.chain, withdraw.nonce, withdraw.receiver);
-      if (hash && sender_id) return null;
+      const { signature, hash, sender_id, cleared } = await this.api.executeClearWithdraw(withdraw.chain, withdraw.nonce, withdraw.receiver);
+      if (cleared || (hash && sender_id)) return null;
 
       return functionCall({
         methodName: "clear_completed_withdrawal",
@@ -475,9 +459,11 @@ class HotBridge {
       chain_id: chain,
       token_id: token,
       msg,
+      intent_account: deposit.intentAccount,
+      ...(deposit.tx ? { source_tx: deposit.tx } : {}),
     });
 
-    if (hash && sender_id) return { hash, sender: sender_id };
+    if (hash) return { hash, sender: sender_id ?? GlobalSettings.omniHotContract };
     if (status === "ok") return null;
 
     if (!signature) throw new FailedToExecuteDepositError(status);
@@ -770,10 +756,11 @@ class HotBridge {
     const tx = await this.publishIntents([signedIntents], result.quoteHashes);
     if (args.chain === Network.Near) return; // NEAR chain has native withdrawals
 
-    this.api.notifyWithdrawal(tx.hash);
-
     this.logger?.log(`Parsing withdrawal nonce`);
     const nonce = await this.near.parseWithdrawalNonce(tx.hash, tx.sender);
+
+    // fire and forget: the registry lets hex-mpc find and finish the withdrawal if it gets stuck
+    this.api.registerWithdrawal({ chain_id: args.chain, nonce, receiver: args.receiver, intent_account: args.intentAccount, near_tx: tx.hash }).catch(() => {});
 
     this.logger?.log(`Waiting for gasless withdrawal`);
     if (result.gasless) {
